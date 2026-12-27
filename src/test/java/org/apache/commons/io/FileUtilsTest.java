@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -46,6 +47,7 @@ import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.charset.UnsupportedCharsetException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -74,6 +76,7 @@ import java.util.GregorianCalendar;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -85,8 +88,6 @@ import org.apache.commons.io.file.AbstractTempDirTest;
 import org.apache.commons.io.file.Counters.PathCounters;
 import org.apache.commons.io.file.NioFileSystem;
 import org.apache.commons.io.file.PathUtils;
-import org.apache.commons.io.file.TempDirectory;
-import org.apache.commons.io.file.TempFile;
 import org.apache.commons.io.filefilter.IOFileFilter;
 import org.apache.commons.io.filefilter.NameFileFilter;
 import org.apache.commons.io.filefilter.WildcardFileFilter;
@@ -99,6 +100,7 @@ import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.function.ThrowingSupplier;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -170,6 +172,39 @@ class FileUtilsTest extends AbstractTempDirTest {
      */
     private static final ListDirectoryWalker LIST_WALKER = new ListDirectoryWalker();
 
+    /**
+     * Forces the copy-and-delete fallback without requiring a second file system.
+     *
+     * @param file the source file.
+     * @return the source file with a failing rename.
+     */
+    private static File createMoveSource(final File file) {
+        return createMoveSource(file, file::delete);
+    }
+
+    /**
+     * Forces the copy-and-delete fallback and controls what happens when the source is deleted.
+     *
+     * @param file the source file.
+     * @param delete the operation to perform instead of deleting the source.
+     * @return the source file with a failing rename.
+     */
+    private static File createMoveSource(final File file, final ThrowingSupplier<Boolean> delete) {
+        return new File(file.getAbsolutePath()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean delete() {
+                return assertDoesNotThrow(delete);
+            }
+
+            @Override
+            public boolean renameTo(final File dest) {
+                return false;
+            }
+        };
+    }
+
     private static void setDosReadOnly(final Path p, final boolean readOnly) throws IOException {
         if (Files.getFileStore(p).supportsFileAttributeView(DosFileAttributeView.class)) {
             Files.setAttribute(p, "dos:readonly", readOnly, LinkOption.NOFOLLOW_LINKS);
@@ -189,6 +224,22 @@ class FileUtilsTest extends AbstractTempDirTest {
         try (InputStream fis = Files.newInputStream(destination.toPath()); InputStream expected = getClass().getResourceAsStream(resourceName)) {
             assertTrue(IOUtils.contentEquals(expected, fis), "Content is not equal.");
         }
+    }
+
+    /**
+     * Checks that moving a relative link onto its prospective target preserves both original entries.
+     *
+     * @param target the relative link target.
+     * @throws IOException if the test files cannot be created or read.
+     */
+    private void assertMoveRejectsLinkCycle(final Path target) throws IOException {
+        final Path input = Files.createDirectory(tempDirPath.resolve("input"));
+        Files.createFile(input.resolve(target));
+        final Path link = Files.createSymbolicLink(input.resolve("link"), target);
+        FileUtils.writeStringToFile(testFile1, "old", StandardCharsets.UTF_8);
+        assertThrows(IllegalArgumentException.class, () -> FileUtils.moveFile(link.toFile(), testFile1, StandardCopyOption.REPLACE_EXISTING));
+        assertEquals(target, Files.readSymbolicLink(link));
+        assertEquals("old", FileUtils.readFileToString(testFile1, StandardCharsets.UTF_8));
     }
 
     private void backDateFile10Minutes(final File testFile) throws IOException {
@@ -1703,31 +1754,37 @@ class FileUtilsTest extends AbstractTempDirTest {
      */
     @Test
     @EnabledOnOs(value = OS.MAC)
-    void testForceDeleteReadOnlyDirectory() throws Exception {
-        try (TempDirectory destDir = TempDirectory.create("dir-");
-                TempFile destination = TempFile.create(destDir, "test-", ".txt")) {
-            // sanity check structure
-            assertTrue(Files.isDirectory(destDir.get()));
-            assertEquals(destDir.get(), destination.get().getParent());
-            // sanity check attributes
-            final File file = destination.toFile();
+    void testForceDeleteReadOnlyDirectory(@TempDir final Path tempDir) throws Exception {
+        final Path readOnlyFileDir = Files.createDirectory(tempDir.resolve("read-only-file"));
+        final Path readOnlyFile = Files.createTempFile(readOnlyFileDir, "test-", ".txt");
+        // sanity check structure
+        assertTrue(Files.isDirectory(readOnlyFileDir));
+        assertEquals(readOnlyFileDir, readOnlyFile.getParent());
+        // sanity check attributes
+        final File file = readOnlyFile.toFile();
+        try {
             assertTrue(file.setReadOnly());
             assertTrue(file.canRead());
             assertFalse(file.canWrite());
-            // sanity check that File.delete() deletes a read-only directory.
-            final PathCounters delete = destDir.delete();
+            // sanity check that PathUtils.delete() deletes a directory containing a read-only file.
+            final PathCounters delete = PathUtils.delete(readOnlyFileDir);
             assertEquals(1, delete.getDirectoryCounter().get());
             assertEquals(1, delete.getFileCounter().get());
             assertFalse(file.exists());
-            assertFalse(destDir.exists());
+            assertFalse(Files.exists(readOnlyFileDir));
+        } finally {
+            if (file.exists()) {
+                assertTrue(file.setWritable(true));
+            }
         }
-        try (TempDirectory destDir = TempDirectory.create("dir-");
-                TempFile destination = TempFile.create(destDir, "test-", ".txt")) {
-            // sanity check structure
-            assertTrue(Files.isDirectory(destDir.get()));
-            assertEquals(destDir.get(), destination.get().getParent());
-            // sanity check attributes
-            final File dir = destDir.toFile();
+        final Path readOnlyDir = Files.createDirectory(tempDir.resolve("read-only-directory"));
+        final Path readOnlyDirFile = Files.createTempFile(readOnlyDir, "test-", ".txt");
+        // sanity check structure
+        assertTrue(Files.isDirectory(readOnlyDir));
+        assertEquals(readOnlyDir, readOnlyDirFile.getParent());
+        // sanity check attributes
+        final File dir = readOnlyDir.toFile();
+        try {
             // real test
             assertTrue(dir.setReadOnly());
             assertTrue(dir.canRead());
@@ -1735,36 +1792,36 @@ class FileUtilsTest extends AbstractTempDirTest {
             assertTrue(dir.exists(), "File doesn't exist to delete");
             // TODO Passes on macOS, fails on Linux and Windows with AccessDeniedException.
             FileUtils.forceDelete(dir);
-            assertFalse(destination.exists(), "Check deletion");
+            assertFalse(Files.exists(readOnlyDirFile), "Check deletion");
             assertFalse(dir.exists(), "Check deletion");
-            assertFalse(destDir.exists(), "Check deletion");
+            assertFalse(Files.exists(readOnlyDir), "Check deletion");
+        } finally {
+            if (dir.exists()) {
+                assertTrue(dir.setWritable(true));
+            }
         }
     }
 
     @Test
     void testForceDeleteReadOnlyFile() throws Exception {
-        try (TempFile destination = TempFile.create("test-", ".txt")) {
-            final File file = destination.toFile();
-            assertTrue(file.setReadOnly(), "Setting file read-only successful");
-            assertTrue(file.canRead(), "File must be readable");
-            assertFalse(file.canWrite(), "File must not be writable");
-            assertTrue(file.exists(), "File doesn't exist to delete");
-            // Since JDK 25 on Windows, File.delete() refuses to remove files
-            // with the DOS readonly bit set (JDK-8355954).
-            // We clear the bit here for consistency across JDK versions.
-            setDosReadOnly(file.toPath(), false);
-            assertTrue(file.delete(), "File.delete() must delete read-only file");
-        }
-        try (TempFile destination = TempFile.create("test-", ".txt")) {
-            final File file = destination.toFile();
-            // real test
-            assertTrue(file.setReadOnly(), "Setting file read-only successful");
-            assertTrue(file.canRead(), "File must be readable");
-            assertFalse(file.canWrite(), "File must not be writable");
-            assertTrue(file.exists(), "File doesn't exist to delete");
-            FileUtils.forceDelete(file);
-            assertFalse(file.exists(), "FileUtils.forceDelete() must delete read-only file");
-        }
+        final File readOnlyFile = Files.createTempFile(tempDirPath, "test-", ".txt").toFile();
+        assertTrue(readOnlyFile.setReadOnly(), "Setting file read-only successful");
+        assertTrue(readOnlyFile.canRead(), "File must be readable");
+        assertFalse(readOnlyFile.canWrite(), "File must not be writable");
+        assertTrue(readOnlyFile.exists(), "File doesn't exist to delete");
+        // Since JDK 25 on Windows, File.delete() refuses to remove files
+        // with the DOS readonly bit set (JDK-8355954).
+        // We clear the bit here for consistency across JDK versions.
+        setDosReadOnly(readOnlyFile.toPath(), false);
+        assertTrue(readOnlyFile.delete(), "File.delete() must delete read-only file");
+        final File forceDeleteFile = Files.createTempFile(tempDirPath, "test-", ".txt").toFile();
+        // real test
+        assertTrue(forceDeleteFile.setReadOnly(), "Setting file read-only successful");
+        assertTrue(forceDeleteFile.canRead(), "File must be readable");
+        assertFalse(forceDeleteFile.canWrite(), "File must not be writable");
+        assertTrue(forceDeleteFile.exists(), "File doesn't exist to delete");
+        FileUtils.forceDelete(forceDeleteFile);
+        assertFalse(forceDeleteFile.exists(), "FileUtils.forceDelete() must delete read-only file");
     }
 
     @Test
@@ -1791,74 +1848,80 @@ class FileUtilsTest extends AbstractTempDirTest {
      */
     @Test
     @EnabledOnOs(value = OS.MAC)
-    void testForceDeleteUnwritableDirectory() throws Exception {
-        try (TempDirectory destDir = TempDirectory.create("dir-");
-                TempFile file = TempFile.create(destDir, "test-", ".txt")) {
-            // sanity check structure
-            assertTrue(Files.isDirectory(destDir.get()));
-            assertEquals(destDir.get(), file.get().getParent());
-            // sanity check attributes
-            final File dir = destDir.toFile();
-            assertTrue(dir.canWrite());
+    void testForceDeleteUnwritableDirectory(@TempDir final Path tempDir) throws Exception {
+        final Path unwritableDir = Files.createDirectory(tempDir.resolve("unwritable-directory"));
+        final Path unwritableFile = Files.createTempFile(unwritableDir, "test-", ".txt");
+        // sanity check structure
+        assertTrue(Files.isDirectory(unwritableDir));
+        assertEquals(unwritableDir, unwritableFile.getParent());
+        // sanity check attributes
+        final File unwritableDirectory = unwritableDir.toFile();
+        try {
+            assertTrue(unwritableDirectory.canWrite());
             // Windows: setWritable(false) returns false.
-            assertTrue(dir.setWritable(false), () -> "setWritable(false) on " + dir);
-            assertFalse(dir.canWrite());
-            assertTrue(dir.canRead());
+            assertTrue(unwritableDirectory.setWritable(false), () -> "setWritable(false) on " + unwritableDirectory);
+            assertFalse(unwritableDirectory.canWrite());
+            assertTrue(unwritableDirectory.canRead());
             // sanity check that File.delete() cannot delete non-empty directories.
-            assertFalse(dir.delete());
+            assertFalse(unwritableDirectory.delete());
             // delete underlying file.
-            assertFalse(file.toFile().delete());
-            // reset attribute so we can delete file and auto-close/delete dir.
-            assertTrue(dir.setWritable(true));
-            assertTrue(file.toFile().delete());
+            assertFalse(unwritableFile.toFile().delete());
+            // reset attribute so we can delete the file.
+            assertTrue(unwritableDirectory.setWritable(true));
+            assertTrue(unwritableFile.toFile().delete());
+        } finally {
+            if (unwritableDirectory.exists()) {
+                assertTrue(unwritableDirectory.setWritable(true));
+            }
         }
-        try (TempDirectory destDir = TempDirectory.create("dir-");
-                TempFile file = TempFile.create(destDir, "test-", ".txt")) {
-            // sanity check structure
-            assertTrue(Files.isDirectory(destDir.get()));
-            assertEquals(destDir.get(), file.get().getParent());
-            // sanity check attributes
-            final File dir = destDir.toFile();
-            assertTrue(dir.canWrite());
-            assertTrue(dir.setWritable(false));
-            assertFalse(dir.canWrite());
-            assertTrue(dir.canRead());
+        final Path forceDeleteDir = Files.createDirectory(tempDir.resolve("force-delete-directory"));
+        final Path forceDeleteFile = Files.createTempFile(forceDeleteDir, "test-", ".txt");
+        // sanity check structure
+        assertTrue(Files.isDirectory(forceDeleteDir));
+        assertEquals(forceDeleteDir, forceDeleteFile.getParent());
+        // sanity check attributes
+        final File forceDeleteDirectory = forceDeleteDir.toFile();
+        try {
+            assertTrue(forceDeleteDirectory.canWrite());
+            assertTrue(forceDeleteDirectory.setWritable(false));
+            assertFalse(forceDeleteDirectory.canWrite());
+            assertTrue(forceDeleteDirectory.canRead());
             // sanity check that File.delete() cannot delete non-empty directories.
-            assertFalse(dir.delete());
+            assertFalse(forceDeleteDirectory.delete());
             // test
             // Linux: Fails with AccessDeniedException.
-            FileUtils.forceDelete(dir);
-            assertFalse(file.exists());
-            assertFalse(dir.exists());
+            FileUtils.forceDelete(forceDeleteDirectory);
+            assertFalse(Files.exists(forceDeleteFile));
+            assertFalse(forceDeleteDirectory.exists());
+        } finally {
+            if (forceDeleteDirectory.exists()) {
+                assertTrue(forceDeleteDirectory.setWritable(true));
+            }
         }
     }
 
     @Test
     void testForceDeleteUnwritableFile() throws Exception {
-        try (TempFile destination = TempFile.create("test-", ".txt")) {
-            final File file = destination.toFile();
-            assertTrue(file.canWrite(), "File must be writable");
-            assertTrue(file.setWritable(false), "Setting file unwritable successful");
-            assertFalse(file.canWrite(), "File must not be writable");
-            assertTrue(file.canRead(), "File must be readable");
-            assertTrue(file.exists(), "File must exist to delete");
-            // Since JDK 25 on Windows, File.delete() refuses to remove files
-            // with the DOS readonly bit set (JDK-8355954).
-            // We clear the bit here for consistency across JDK versions.
-            setDosReadOnly(file.toPath(), false);
-            assertTrue(file.delete(), "File.delete() must delete unwritable file");
-        }
-        try (TempFile destination = TempFile.create("test-", ".txt")) {
-            final File file = destination.toFile();
-            // real test
-            assertTrue(file.canWrite(), "File must be writable");
-            assertTrue(file.setWritable(false), "Setting file unwritable successful");
-            assertFalse(file.canWrite(), "File must not be writable");
-            assertTrue(file.canRead(), "File must be readable");
-            assertTrue(file.exists(), "File must exist to delete");
-            FileUtils.forceDelete(file);
-            assertFalse(file.exists(), "FileUtils.forceDelete() must delete unwritable file");
-        }
+        final File unwritableFile = Files.createTempFile(tempDirPath, "test-", ".txt").toFile();
+        assertTrue(unwritableFile.canWrite(), "File must be writable");
+        assertTrue(unwritableFile.setWritable(false), "Setting file unwritable successful");
+        assertFalse(unwritableFile.canWrite(), "File must not be writable");
+        assertTrue(unwritableFile.canRead(), "File must be readable");
+        assertTrue(unwritableFile.exists(), "File must exist to delete");
+        // Since JDK 25 on Windows, File.delete() refuses to remove files
+        // with the DOS readonly bit set (JDK-8355954).
+        // We clear the bit here for consistency across JDK versions.
+        setDosReadOnly(unwritableFile.toPath(), false);
+        assertTrue(unwritableFile.delete(), "File.delete() must delete unwritable file");
+        final File forceDeleteFile = Files.createTempFile(tempDirPath, "test-", ".txt").toFile();
+        // real test
+        assertTrue(forceDeleteFile.canWrite(), "File must be writable");
+        assertTrue(forceDeleteFile.setWritable(false), "Setting file unwritable successful");
+        assertFalse(forceDeleteFile.canWrite(), "File must not be writable");
+        assertTrue(forceDeleteFile.canRead(), "File must be readable");
+        assertTrue(forceDeleteFile.exists(), "File must exist to delete");
+        FileUtils.forceDelete(forceDeleteFile);
+        assertFalse(forceDeleteFile.exists(), "FileUtils.forceDelete() must delete unwritable file");
     }
 
     @Test
@@ -1996,26 +2059,22 @@ class FileUtilsTest extends AbstractTempDirTest {
     }
 
     @Test
-    void testIsDirectory() throws IOException {
+    void testIsDirectory(@TempDir final Path tempDir) throws IOException {
         assertFalse(FileUtils.isDirectory(null));
 
         assertTrue(FileUtils.isDirectory(tempDirFile));
         assertFalse(FileUtils.isDirectory(testFile1));
 
-        final File tempDirAsFile;
-        try (TempDirectory tempDir = TempDirectory.create(getClass().getCanonicalName())) {
-            tempDirAsFile = tempDir.toFile();
-            assertTrue(FileUtils.isDirectory(tempDirAsFile));
-        }
+        final Path directory = Files.createDirectory(tempDir.resolve("directory"));
+        final File tempDirAsFile = directory.toFile();
+        assertTrue(FileUtils.isDirectory(tempDirAsFile));
+        Files.delete(directory);
         assertFalse(FileUtils.isDirectory(tempDirAsFile));
     }
 
     @Test
-    void testIsEmptyDirectory() throws IOException {
-        try (TempDirectory tempDir = TempDirectory.create(getClass().getCanonicalName())) {
-            final File tempDirAsFile = tempDir.toFile();
-            assertTrue(FileUtils.isEmptyDirectory(tempDirAsFile));
-        }
+    void testIsEmptyDirectory(@TempDir final Path tempDir) throws IOException {
+        assertTrue(FileUtils.isEmptyDirectory(tempDir.toFile()));
         assertFalse(FileUtils.isEmptyDirectory(DIR_SIZE_1.toFile()));
     }
 
@@ -2510,16 +2569,7 @@ class FileUtilsTest extends AbstractTempDirTest {
     @Test
     void testMoveFile_CopyDelete() throws Exception {
         final File destination = new File(tempDirFile, "move2.txt");
-        final File src = new File(testFile1.getAbsolutePath()) {
-            private static final long serialVersionUID = 1L;
-
-            // Force renameTo to fail, as if destination is on another
-            // filesystem
-            @Override
-            public boolean renameTo(final File f) {
-                return false;
-            }
-        };
+        final File src = createMoveSource(testFile1);
         FileUtils.moveFile(src, destination);
         assertTrue(destination.exists(), "Check Exist");
         assertFalse(src.exists(), "Original deleted");
@@ -2528,23 +2578,7 @@ class FileUtilsTest extends AbstractTempDirTest {
     @Test
     void testMoveFile_CopyDelete_Failed() {
         final File destination = new File(tempDirFile, "move3.txt");
-        final File src = new File(testFile1.getAbsolutePath()) {
-            private static final long serialVersionUID = 1L;
-
-            // Force delete failure
-            @Override
-            public boolean delete() {
-                return false;
-            }
-
-            // Force renameTo to fail, as if destination is on another
-            // filesystem
-            @Override
-            public boolean renameTo(final File f) {
-                return false;
-            }
-
-        };
+        final File src = createMoveSource(testFile1, () -> false);
         assertThrows(IOException.class, () -> FileUtils.moveFile(src, destination));
         // expected
         assertFalse(destination.exists(), "Check Rollback");
@@ -2557,16 +2591,7 @@ class FileUtilsTest extends AbstractTempDirTest {
 
         backDateFile10Minutes(testFile1); // set test file back 10 minutes
 
-        final File src = new File(testFile1.getAbsolutePath()) {
-            private static final long serialVersionUID = 1L;
-
-            // Force renameTo to fail, as if destination is on another
-            // filesystem
-            @Override
-            public boolean renameTo(final File f) {
-                return false;
-            }
-        };
+        final File src = createMoveSource(testFile1);
         final long expected = getLastModifiedMillis(testFile1);
 
         FileUtils.moveFile(src, destination, StandardCopyOption.COPY_ATTRIBUTES);
@@ -2587,16 +2612,7 @@ class FileUtilsTest extends AbstractTempDirTest {
         // destination file time should not be less than this (allowing for granularity)
         final long nowMillis = System.currentTimeMillis() - 1000L;
 
-        final File src = new File(testFile1.getAbsolutePath()) {
-            private static final long serialVersionUID = 1L;
-
-            // Force renameTo to fail, as if destination is on another
-            // filesystem
-            @Override
-            public boolean renameTo(final File f) {
-                return false;
-            }
-        };
+        final File src = createMoveSource(testFile1);
         final long unexpectedMillis = getLastModifiedMillis(testFile1);
 
         FileUtils.moveFile(src, destination, PathUtils.EMPTY_COPY_OPTIONS);
@@ -2649,6 +2665,214 @@ class FileUtilsTest extends AbstractTempDirTest {
         FileUtils.moveFile(testFile1, destination);
         assertTrue(destination.exists(), "Check Exist");
         assertFalse(testFile1.exists(), "Original deleted");
+    }
+
+    @Test
+    void testMoveFile_RejectDanglingDestination() throws IOException {
+        final Path target = Paths.get("missing");
+        final Path link = Files.createSymbolicLink(tempDirPath.resolve("link"), target);
+        assertThrows(FileExistsException.class, () -> FileUtils.moveFile(testFile1, link.toFile()));
+        assertTrue(testFile1.exists());
+        assertEquals(target, Files.readSymbolicLink(link));
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting() throws IOException {
+        FileUtils.writeStringToFile(testFile1, "new", StandardCharsets.UTF_8);
+        FileUtils.writeStringToFile(testFile2, "old", StandardCharsets.UTF_8);
+        assertThrows(FileExistsException.class, () -> FileUtils.moveFile(testFile1, testFile2, StandardCopyOption.COPY_ATTRIBUTES));
+        assertEquals("old", FileUtils.readFileToString(testFile2, StandardCharsets.UTF_8));
+
+        FileUtils.moveFile(testFile1, testFile2, StandardCopyOption.REPLACE_EXISTING);
+        assertFalse(testFile1.exists());
+        assertEquals("new", FileUtils.readFileToString(testFile2, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_CopyDelete() throws IOException {
+        FileUtils.writeStringToFile(testFile1, "new", StandardCharsets.UTF_8);
+        FileUtils.writeStringToFile(testFile2, "old", StandardCharsets.UTF_8);
+        backDateFile10Minutes(testFile1);
+        final long expected = getLastModifiedMillis(testFile1);
+
+        FileUtils.moveFile(createMoveSource(testFile1), testFile2, StandardCopyOption.COPY_ATTRIBUTES, StandardCopyOption.REPLACE_EXISTING);
+        assertFalse(testFile1.exists());
+        assertEquals("new", FileUtils.readFileToString(testFile2, StandardCharsets.UTF_8));
+        assertEquals(expected, getLastModifiedMillis(testFile2));
+        assertArrayEquals(new File[] {testFile2}, tempDirFile.listFiles());
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_CopyDelete_Failed() throws IOException {
+        FileUtils.writeStringToFile(testFile1, "new", StandardCharsets.UTF_8);
+        FileUtils.writeStringToFile(testFile2, "old", StandardCharsets.UTF_8);
+        final File src = createMoveSource(testFile1, () -> false);
+
+        assertThrowsExactly(IOException.class, () -> FileUtils.moveFile(src, testFile2, StandardCopyOption.REPLACE_EXISTING));
+        assertEquals("new", FileUtils.readFileToString(testFile1, StandardCharsets.UTF_8));
+        assertEquals("old", FileUtils.readFileToString(testFile2, StandardCharsets.UTF_8));
+        assertEquals(2, tempDirFile.list().length);
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_CopyDelete_RestoreDanglingLink() throws IOException {
+        final Path target = Paths.get("missing");
+        final Path link = Files.createSymbolicLink(tempDirPath.resolve("link"), target);
+        final File src = createMoveSource(testFile1, () -> false);
+
+        assertThrowsExactly(IOException.class, () -> FileUtils.moveFile(src, link.toFile(), StandardCopyOption.REPLACE_EXISTING));
+        assertTrue(src.exists());
+        assertEquals(target, Files.readSymbolicLink(link));
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_CopyDelete_RestoreFailed() throws IOException {
+        FileUtils.writeStringToFile(testFile1, "new", StandardCharsets.UTF_8);
+        FileUtils.writeStringToFile(testFile2, "old", StandardCharsets.UTF_8);
+        final Path destination = testFile2.toPath();
+        final Path marker = destination.resolve("keep");
+        final File src = createMoveSource(testFile1, () -> {
+            assertEquals("new", FileUtils.readFileToString(testFile2, StandardCharsets.UTF_8));
+            // Block restoration with a nonempty directory after the replacement has been installed.
+            Files.delete(destination);
+            Files.createDirectory(destination);
+            Files.createFile(marker);
+            return false;
+        });
+
+        final IOException failure = assertThrowsExactly(IOException.class, () -> FileUtils.moveFile(src, testFile2, StandardCopyOption.REPLACE_EXISTING));
+        assertTrue(failure.getMessage().contains("Failed to delete original file"));
+        assertTrue(failure.getSuppressed().length > 0);
+        final FileSystemException restoreFailure = assertInstanceOf(FileSystemException.class, failure.getSuppressed()[0]);
+        assertTrue(destination.toString().equals(restoreFailure.getFile()) || destination.toString().equals(restoreFailure.getOtherFile()));
+        assertEquals("new", FileUtils.readFileToString(testFile1, StandardCharsets.UTF_8));
+        assertTrue(Files.isRegularFile(marker));
+        final File[] directories = tempDirFile.listFiles(file -> file.isDirectory() && !file.equals(testFile2));
+        assertEquals(1, directories.length);
+        final File[] backups = directories[0].listFiles();
+        assertEquals(1, backups.length);
+        assertEquals("old", FileUtils.readFileToString(backups[0], StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_CopyFailed() throws IOException {
+        final File src = createMoveSource(testFile1);
+        FileUtils.writeStringToFile(testFile2, "old", StandardCharsets.UTF_8);
+        // ATOMIC_MOVE is not a copy option.
+        assertThrows(UnsupportedOperationException.class,
+                () -> FileUtils.moveFile(src, testFile2, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE));
+        assertTrue(src.exists());
+        assertEquals("old", FileUtils.readFileToString(testFile2, StandardCharsets.UTF_8));
+        assertEquals(2, tempDirFile.list().length);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMoveFile_ReplaceExisting_DanglingLinkToSelf(final boolean throughAlias) throws IOException {
+        final Path input = Files.createDirectory(tempDirPath.resolve("input"));
+        final Path target = Paths.get("missing");
+        final Path link = Files.createSymbolicLink(input.resolve("link"), target);
+        final File src = throughAlias ? createMoveSource(link.toFile()) : link.toFile();
+        final File dest = throughAlias ? Files.createSymbolicLink(tempDirPath.resolve("alias"), input).resolve("link").toFile() : src;
+        assertThrows(IllegalArgumentException.class,
+                () -> FileUtils.moveFile(src, dest, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS));
+        assertEquals(target, Files.readSymbolicLink(link));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMoveFile_ReplaceExisting_DanglingSource(final boolean forceCopy) throws IOException {
+        final Path input = Files.createDirectory(tempDirPath.resolve("input"));
+        final Path target = testFile2.toPath().getFileName();
+        final Path link = Files.createSymbolicLink(input.resolve("link"), target);
+        final File src = forceCopy ? createMoveSource(link.toFile()) : link.toFile();
+        assertFalse(Files.exists(link));
+
+        FileUtils.moveFile(src, testFile1, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS);
+        assertFalse(Files.exists(link, LinkOption.NOFOLLOW_LINKS));
+        assertEquals(target, Files.readSymbolicLink(testFile1.toPath()));
+        assertTrue(Files.isSameFile(testFile1.toPath(), testFile2.toPath()));
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_Directory() throws IOException {
+        final File directory = Files.createDirectory(tempDirPath.resolve("dest")).toFile();
+        assertThrows(IllegalArgumentException.class, () -> FileUtils.moveFile(testFile1, directory, StandardCopyOption.REPLACE_EXISTING));
+        assertTrue(testFile1.exists());
+        assertTrue(directory.isDirectory());
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_MissingDestination() throws IOException {
+        final File destination = new File(tempDirFile, "newDir/moved.txt");
+        FileUtils.writeStringToFile(testFile1, "new", StandardCharsets.UTF_8);
+        FileUtils.moveFile(createMoveSource(testFile1), destination, StandardCopyOption.REPLACE_EXISTING);
+        assertFalse(testFile1.exists());
+        assertEquals("new", FileUtils.readFileToString(destination, StandardCharsets.UTF_8));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMoveFile_ReplaceExisting_RelativeLinkToSharedTarget(final boolean hardLink) throws IOException {
+        final Path input = Files.createDirectory(tempDirPath.resolve("input"));
+        final Path target = Paths.get("alias");
+        Files.createFile(input.resolve(target));
+        final Path link = Files.createSymbolicLink(input.resolve("link"), target);
+        FileUtils.writeStringToFile(testFile1, "old", StandardCharsets.UTF_8);
+        // The target survives replacement of the old directory entry in both cases.
+        final Path alias = tempDirPath.resolve(target);
+        if (hardLink) {
+            Files.createLink(alias, testFile1.toPath());
+        } else {
+            Files.move(testFile1.toPath(), alias);
+            Files.createSymbolicLink(testFile1.toPath(), target);
+        }
+        FileUtils.moveFile(link.toFile(), testFile1, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS);
+        assertFalse(Files.exists(link, LinkOption.NOFOLLOW_LINKS));
+        assertEquals(target, Files.readSymbolicLink(testFile1.toPath()));
+        assertEquals("old", FileUtils.readFileToString(testFile1, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_RelativeLinkToSelf() throws IOException {
+        assertMoveRejectsLinkCycle(testFile1.toPath().getFileName());
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_RelativeLinkToSelfDifferentCase() throws IOException {
+        final Path target = Paths.get(testFile1.getName().toUpperCase(Locale.ROOT));
+        assumeTrue(Files.exists(tempDirPath.resolve(target)), "Requires a case-insensitive file system");
+        assertMoveRejectsLinkCycle(target);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMoveFile_ReplaceExisting_RelativeLinkToSelfThroughLink(final boolean symbolicDestination) throws IOException {
+        if (symbolicDestination) {
+            Files.delete(testFile1.toPath());
+            Files.createSymbolicLink(testFile1.toPath(), testFile2.toPath().getFileName());
+        }
+        final Path target = Paths.get("alias");
+        Files.createSymbolicLink(tempDirPath.resolve(target), testFile1.toPath().getFileName());
+        assertMoveRejectsLinkCycle(target);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMoveFile_ReplaceExisting_SameFile(final boolean hardLink) throws IOException {
+        final File dest = hardLink ? Files.createLink(tempDirPath.resolve("link"), testFile1.toPath()).toFile() : testFile1;
+        assertThrows(IllegalArgumentException.class, () -> FileUtils.moveFile(testFile1, dest, StandardCopyOption.REPLACE_EXISTING));
+        assertTrue(testFile1.exists());
+        assertTrue(Files.isSameFile(testFile1.toPath(), dest.toPath()));
+    }
+
+    @Test
+    void testMoveFile_ReplaceExisting_SymbolicLinkToDestination() throws IOException {
+        FileUtils.writeStringToFile(testFile1, "original", StandardCharsets.UTF_8);
+        final Path link = Files.createSymbolicLink(tempDirPath.resolve("link"), testFile1.toPath());
+        assertThrows(IllegalArgumentException.class, () -> FileUtils.moveFile(link.toFile(), testFile1, StandardCopyOption.REPLACE_EXISTING));
+        assertTrue(Files.isSymbolicLink(link));
+        assertEquals("original", FileUtils.readFileToString(testFile1, StandardCharsets.UTF_8));
     }
 
     @Test

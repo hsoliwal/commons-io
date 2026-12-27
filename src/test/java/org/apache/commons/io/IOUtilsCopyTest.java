@@ -31,9 +31,9 @@ import java.io.Writer;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 
-import org.apache.commons.io.file.TempFile;
 import org.apache.commons.io.input.NullInputStream;
 import org.apache.commons.io.input.NullReader;
 import org.apache.commons.io.output.ByteArrayOutputStream;
@@ -43,6 +43,7 @@ import org.apache.commons.io.test.TestUtils;
 import org.apache.commons.io.test.ThrowOnCloseInputStream;
 import org.apache.commons.io.test.ThrowOnFlushAndCloseOutputStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Tests {@link IOUtils} copy methods.
@@ -273,18 +274,13 @@ class IOUtilsCopyTest {
 
     @Test
     void testCopy_readerToAppendable_IO84() throws Exception {
-        final long size = (long) Integer.MAX_VALUE + (long) 1;
-        final Reader reader = new NullReader(size);
-        final NullWriter writer = new NullWriter();
-
-        // Test copy() method
-        assertEquals(size, IOUtils.copy(reader, (Appendable) writer));
-
-        // reset the input
-        reader.close();
-
-        // Test copyLarge() method
-        assertEquals(size, IOUtils.copyLarge(reader, writer), "copy()");
+        final long size = Integer.MAX_VALUE + 1L;
+        try (Reader reader = new NullReader(size)) {
+            assertEquals(size, IOUtils.copy(reader, (Appendable) NullWriter.INSTANCE));
+        }
+        try (Reader reader = new NullReader(size)) {
+            assertEquals(size, IOUtils.copyLarge(reader, NullWriter.INSTANCE), "copyLarge()");
+        }
     }
 
     @Test
@@ -420,18 +416,13 @@ class IOUtilsCopyTest {
      */
     @Test
     void testCopy_readerToWriter_IO84() throws Exception {
-        final long size = (long) Integer.MAX_VALUE + (long) 1;
-        final Reader reader = new NullReader(size);
-        final Writer writer = new NullWriter();
-
-        // Test copy() method
-        assertEquals(-1, IOUtils.copy(reader, writer));
-
-        // reset the input
-        reader.close();
-
-        // Test copyLarge() method
-        assertEquals(size, IOUtils.copyLarge(reader, writer), "copyLarge()");
+        final long size = Integer.MAX_VALUE + 1L;
+        try (Reader reader = new NullReader(size)) {
+            assertEquals(-1, IOUtils.copy(reader, NullWriter.INSTANCE));
+        }
+        try (Reader reader = new NullReader(size)) {
+            assertEquals(size, IOUtils.copyLarge(reader, NullWriter.INSTANCE), "copyLarge()");
+        }
     }
 
     @Test
@@ -452,15 +443,14 @@ class IOUtilsCopyTest {
     }
 
     @Test
-    void testCopy_URLToFile() throws Exception {
+    void testCopy_URLToFile(@TempDir final Path tempDir) throws Exception {
         final String name = "/org/apache/commons/io/abitmorethan16k.txt";
         final URL in = getClass().getResource(name);
         assertNotNull(in, name);
 
-        try (TempFile path = TempFile.create("testCopy_URLToFile", ".txt")) {
-            IOUtils.copy(in, path.toFile());
-            assertArrayEquals(Files.readAllBytes(Paths.get("src/test/resources" + name)), Files.readAllBytes(path.get()));
-        }
+        final Path path = Files.createTempFile(tempDir, "testCopy_URLToFile", ".txt");
+        IOUtils.copy(in, path.toFile());
+        assertArrayEquals(Files.readAllBytes(Paths.get("src/test/resources" + name)), Files.readAllBytes(path));
     }
 
     @Test

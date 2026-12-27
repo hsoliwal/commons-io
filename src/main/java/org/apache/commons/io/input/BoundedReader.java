@@ -22,6 +22,8 @@ import static org.apache.commons.io.IOUtils.EOF;
 
 import java.io.IOException;
 import java.io.Reader;
+import java.nio.CharBuffer;
+import java.nio.ReadOnlyBufferException;
 
 import org.apache.commons.io.IOUtils;
 
@@ -30,8 +32,7 @@ import org.apache.commons.io.IOUtils;
  * when this limit is reached, regardless of state of underlying reader.
  *
  * <p>
- * One use case is to avoid overrunning the readAheadLimit supplied to {@link Reader#mark(int)}, since reading
- * too many characters removes the ability to do a successful reset.
+ * One use case is to avoid overrunning the read-ahead limit supplied to {@link Reader#mark(int)}, since reading too many characters may invalidate the mark.
  * </p>
  *
  * @since 2.5
@@ -44,7 +45,7 @@ public class BoundedReader extends ProxyReader {
 
     private int markedAt = INVALID;
 
-    private int readAheadLimit; // Internally, this value will never exceed the allowed size
+    private int readAheadLimit;
 
     private final int maxCharsFromTargetReader;
 
@@ -60,18 +61,19 @@ public class BoundedReader extends ProxyReader {
     }
 
     /**
-     * marks the target stream.
+     * Marks the target reader at its current position.
      *
-     * @param readAheadLimit The number of characters that can be read while still retaining the ability to do #reset().
-     *                       Note that this parameter is not validated with respect to maxCharsFromTargetReader. There
-     *                       is no way to pass past maxCharsFromTargetReader, even if this value is greater.
+     * <p>
+     * The read-ahead limit is measured from the marked position. The overall character limit supplied to the constructor still applies.
+     * </p>
      *
+     * @param readAheadLimit The number of characters allowed to be read from the marked position, subject to the overall character limit.
      * @throws IOException If an I/O error occurs while calling the underlying reader's mark method.
      * @see Reader#mark(int)
      */
     @Override
     public void mark(final int readAheadLimit) throws IOException {
-        this.readAheadLimit = readAheadLimit - charsRead;
+        this.readAheadLimit = readAheadLimit;
         markedAt = charsRead;
         super.mark(readAheadLimit);
     }
@@ -93,12 +95,29 @@ public class BoundedReader extends ProxyReader {
     }
 
     /**
+     * Reads characters into an array.
+     *
+     * @param cbuf The buffer to fill.
+     * @return The number of characters read, 0 if the buffer is empty, or -1 if the overall limit, the read-ahead limit, or the end of the underlying reader
+     *         has been reached.
+     * @throws NullPointerException if the buffer is {@code null}.
+     * @throws IOException If an I/O error occurs while calling the underlying reader's read method.
+     * @since 2.23.0
+     * @see Reader#read(char[])
+     */
+    @Override
+    public int read(final char[] cbuf) throws IOException {
+        return read(cbuf, 0, cbuf.length);
+    }
+
+    /**
      * Reads into an array.
      *
      * @param cbuf The buffer to fill.
      * @param off  The offset.
      * @param len  The number of chars to read.
-     * @return The number of chars read.
+     * @return The number of characters read, 0 if {@code len} is 0, or -1 if the overall limit, the read-ahead limit, or the end of the underlying reader
+     *         has been reached.
      * @throws NullPointerException if the buffer is {@code null}.
      * @throws IndexOutOfBoundsException if {@code off} or {@code len} are negative, or if {@code off + len} is greater than {@code cbuf.length}.
      * @throws IOException If an I/O error occurs while calling the underlying reader's read method.
@@ -119,17 +138,73 @@ public class BoundedReader extends ProxyReader {
     }
 
     /**
-     * Resets the target to the latest mark.
+     * Reads characters into a character buffer.
      *
-     * @throws IOException If an I/O error occurs while calling the underlying reader's reset method.
+     * <p>
+     * The buffer's position advances by the number of characters read. Its limit and mark are unchanged. Read-only buffers are rejected before any characters
+     * are read from the underlying reader.
+     * </p>
+     *
+     * @param target The buffer to fill.
+     * @return The number of characters read, 0 if the buffer has no remaining space, or -1 if the overall limit, the read-ahead limit, or the end of the
+     *         underlying reader has been reached.
+     * @throws NullPointerException if the buffer is {@code null}.
+     * @throws ReadOnlyBufferException if the buffer is read-only.
+     * @throws IOException If an I/O error occurs while calling the underlying reader's read method.
+     * @since 2.23.0
+     * @see Reader#read(CharBuffer)
+     */
+    @Override
+    public int read(final CharBuffer target) throws IOException {
+        if (target.isReadOnly()) {
+            throw new ReadOnlyBufferException();
+        }
+        int count = 0;
+        while (target.hasRemaining()) {
+            final int c = read();
+            if (c == EOF) {
+                return count == 0 ? EOF : count;
+            }
+            target.put((char) c);
+            count++;
+        }
+        return count;
+    }
+
+    /**
+     * Resets the underlying reader.
+     *
+     * <p>
+     * A successful reset restores the character count recorded by {@link #mark(int)}, or sets it to zero if this reader has not been marked.
+     * If this method throws an exception, the character count remains unchanged.
+     * </p>
+     *
+     * @throws IOException If the underlying reader cannot be reset.
      * @see Reader#reset()
      */
     @Override
     public void reset() throws IOException {
-        charsRead = markedAt;
         super.reset();
+        charsRead = markedAt == INVALID ? 0 : markedAt;
     }
 
+    /**
+     * Skips characters in the target reader.
+     *
+     * <p>
+     * Positive requests are limited to the remaining overall character limit supplied to the constructor. The read-ahead limit set by {@link #mark(int)}
+     * does not restrict skipping, so a skip may invalidate the target reader's mark.
+     * </p>
+     *
+     * <p>
+     * Zero and negative requests are passed directly to the target reader.
+     * </p>
+     *
+     * @param n The number of characters to skip.
+     * @return The actual number of characters skipped, or 0 if no characters were skipped.
+     * @throws IOException If an I/O error occurs while calling the underlying reader's skip method.
+     * @see Reader#skip(long)
+     */
     @Override
     public long skip(final long n) throws IOException {
         if (n <= 0) {

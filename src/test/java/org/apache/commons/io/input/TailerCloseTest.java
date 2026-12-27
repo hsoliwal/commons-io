@@ -111,7 +111,7 @@ public class TailerCloseTest {
     }
 
     @AfterEach
-    public void tearDown() throws Exception {
+    void tearDown() throws Exception {
         release.countDown();
         if (tailer != null) {
             tailer.close();
@@ -284,15 +284,15 @@ public class TailerCloseTest {
             private Tailer callbackTailer;
 
             @Override
-            public void init(final Tailer instance) {
-                callbackTailer = instance;
-            }
-
-            @Override
             public void handle(final String line) {
                 callbackTailer.close();
                 result.complete(assertThrows(IllegalStateException.class,
                         () -> callbackTailer.awaitTermination(Duration.ofSeconds(10))).getMessage());
+            }
+
+            @Override
+            public void init(final Tailer instance) {
+                callbackTailer = instance;
             }
         }).get();
         assertEquals("Cannot await termination from the tailer thread", result.get(10, TimeUnit.SECONDS));
@@ -376,7 +376,7 @@ public class TailerCloseTest {
     }
 
     @Test
-    public void testCloseTailer() throws Exception {
+    void testCloseTailer() throws Exception {
         executorService = Executors.newSingleThreadExecutor(TailerCloseTest::newDaemonThread);
         tailer = newBuilder().setExecutorService(executorService).get();
         assertEquals("aaa", result.get(10, TimeUnit.SECONDS));

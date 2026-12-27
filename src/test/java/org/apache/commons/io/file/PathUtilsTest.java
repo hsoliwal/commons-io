@@ -26,7 +26,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.io.File;
 import java.io.IOException;
@@ -34,6 +33,7 @@ import java.io.OutputStream;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -52,11 +52,17 @@ import org.apache.commons.io.test.TestUtils;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.SystemProperties;
-import org.apache.commons.lang3.SystemUtils;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import com.google.common.jimfs.Configuration;
+import com.google.common.jimfs.Jimfs;
 
 /**
  * Tests {@link PathUtils}.
@@ -68,6 +74,25 @@ class PathUtilsTest extends AbstractTempDirTest {
     static final byte[] BYTE_ARRAY_FIXTURE = STRING_FIXTURE.getBytes(StandardCharsets.UTF_8);
 
     private static final String PATH_FIXTURE = "NOTICE.txt";
+
+    /**
+     * Checks that a colon in a provider's file name retains its meaning when the parent path is removed.
+     *
+     * @param fileSystem A file system that allows colons in file names.
+     */
+    private static void assertExtensionAndBaseNameWithColon(final FileSystem fileSystem) {
+        final Path nested = fileSystem.getPath("dir/a:meta.txt");
+        final Path relative = fileSystem.getPath("./a:meta.txt");
+        for (final Path path : new Path[] { nested, nested.getFileName(), fileSystem.getPath("a:meta.txt"), relative, relative.normalize() }) {
+            if (File.separatorChar == '\\') {
+                assertThrows(IllegalArgumentException.class, () -> PathUtils.getExtension(path), path::toString);
+                assertThrows(IllegalArgumentException.class, () -> PathUtils.getBaseName(path), path::toString);
+            } else {
+                assertEquals("txt", PathUtils.getExtension(path), path::toString);
+                assertEquals("a:meta", PathUtils.getBaseName(path), path::toString);
+            }
+        }
+    }
 
     private Path current() {
         return PathUtils.current();
@@ -208,8 +233,8 @@ class PathUtilsTest extends AbstractTempDirTest {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    @DisabledOnOs(value = OS.WINDOWS, disabledReason = "Windows resolves parent traversal differently from POSIX systems")
     void testCreateDirectoriesSymlinkParentTraversal(final boolean absoluteTarget) throws IOException {
-        assumeFalse(SystemUtils.IS_OS_WINDOWS, "Windows resolves parent traversal differently from POSIX systems");
         final Path fixture = Files.createTempDirectory(current().toAbsolutePath().normalize(), "path-utils-");
         try {
             final Path linkDir = Files.createDirectories(fixture.resolve("linkDir"));
@@ -269,9 +294,6 @@ class PathUtilsTest extends AbstractTempDirTest {
         for (final File f : File.listRoots()) {
             assertNull(PathUtils.getBaseName(f.toPath()));
         }
-        if (SystemUtils.IS_OS_WINDOWS) {
-            assertNull(PathUtils.getBaseName(Paths.get("C:\\")));
-        }
     }
 
     @Test
@@ -282,21 +304,34 @@ class PathUtilsTest extends AbstractTempDirTest {
     }
 
     @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void testGetBaseNamePathWindowsRoot() {
+        assertNull(PathUtils.getBaseName(Paths.get("C:\\")));
+    }
+
+    @Test
+    @DisabledOnOs(OS.MAC)
     void testGetDosFileAttributeView() {
         // dir
         final DosFileAttributeView dosFileAttributeView = PathUtils.getDosFileAttributeView(current());
         final Path path = Paths.get("this-file-does-not-exist-at.all");
         assertFalse(Files.exists(path));
-        if (SystemUtils.IS_OS_MAC) {
-            assertNull(dosFileAttributeView);
-            // missing file
-            assertNull(PathUtils.getDosFileAttributeView(path));
-        } else {
-            assertNotNull(dosFileAttributeView);
-            // missing file
-            assertNotNull(PathUtils.getDosFileAttributeView(path));
-        }
-        // null
+        assertNotNull(dosFileAttributeView);
+        // missing file
+        assertNotNull(PathUtils.getDosFileAttributeView(path));
+    }
+
+    @Test
+    @EnabledOnOs(OS.MAC)
+    void testGetDosFileAttributeViewMac() {
+        assertNull(PathUtils.getDosFileAttributeView(current()));
+        final Path path = Paths.get("this-file-does-not-exist-at.all");
+        assertFalse(Files.exists(path));
+        assertNull(PathUtils.getDosFileAttributeView(path));
+    }
+
+    @Test
+    void testGetDosFileAttributeViewNull() {
         assertThrows(NullPointerException.class, () -> PathUtils.getDosFileAttributeView(null));
     }
 
@@ -315,11 +350,62 @@ class PathUtilsTest extends AbstractTempDirTest {
         assertEquals("", PathUtils.getExtension(Paths.get("a\\b\\c")));
         assertEquals("", PathUtils.getExtension(Paths.get("C:\\temp\\foo.bar\\README")));
         assertEquals("ext", PathUtils.getExtension(Paths.get("../filename.ext")));
+    }
 
-        if (File.separatorChar != '\\') {
-            // Upwards compatibility:
-            assertEquals("txt", PathUtils.getExtension(Paths.get("foo.exe:bar.txt")));
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void testGetExtensionAndBaseNameDriveRelative() {
+        final Path path = Paths.get("C:file.txt");
+        assertEquals("txt", PathUtils.getExtension(path));
+        assertEquals("file", PathUtils.getBaseName(path));
+    }
+
+    @Test
+    void testGetExtensionAndBaseNameWithJimfs() throws IOException {
+        try (FileSystem fileSystem = Jimfs.newFileSystem(Configuration.unix())) {
+            assertExtensionAndBaseNameWithColon(fileSystem);
+            final Path file = fileSystem.getPath("dir:meta/file.txt");
+            assertEquals("txt", PathUtils.getExtension(file));
+            assertEquals("file", PathUtils.getBaseName(file));
+            final Path beforeBackslash = fileSystem.getPath("dir/a.b\\c");
+            assertEquals("", PathUtils.getExtension(beforeBackslash));
+            assertEquals("a.b\\c", PathUtils.getBaseName(beforeBackslash));
+            final Path afterBackslash = fileSystem.getPath("dir/a\\b.txt");
+            assertEquals("txt", PathUtils.getExtension(afterBackslash));
+            assertEquals("a\\b", PathUtils.getBaseName(afterBackslash));
+            assertNull(PathUtils.getExtension(fileSystem.getPath("/")));
+            assertNull(PathUtils.getBaseName(fileSystem.getPath("/")));
         }
+    }
+
+    @Test
+    void testGetExtensionAndBaseNameWithJimfsColonAndBackslash() throws IOException {
+        try (FileSystem fileSystem = Jimfs.newFileSystem(Configuration.unix())) {
+            final Path colonBeforeBackslash = fileSystem.getPath("dir/a:meta\\leaf.txt");
+            assertEquals("txt", PathUtils.getExtension(colonBeforeBackslash));
+            assertEquals("a:meta\\leaf", PathUtils.getBaseName(colonBeforeBackslash));
+            final Path colonAfterBackslash = fileSystem.getPath("dir/a:meta\\a:leaf.txt");
+            if (File.separatorChar == '\\') {
+                assertThrows(IllegalArgumentException.class, () -> PathUtils.getExtension(colonAfterBackslash));
+                assertThrows(IllegalArgumentException.class, () -> PathUtils.getBaseName(colonAfterBackslash));
+            } else {
+                assertEquals("txt", PathUtils.getExtension(colonAfterBackslash));
+                assertEquals("a:meta\\a:leaf", PathUtils.getBaseName(colonAfterBackslash));
+            }
+        }
+    }
+
+    @Test
+    void testGetExtensionAndBaseNameWithZipFileSystem() throws IOException {
+        try (FileSystem fileSystem = FileSystems.newFileSystem(Paths.get("src/test/resources/org/apache/commons/io/empty.zip"), (ClassLoader) null)) {
+            assertExtensionAndBaseNameWithColon(fileSystem);
+        }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void testGetExtensionWithColon() {
+        assertEquals("txt", PathUtils.getExtension(Paths.get("foo.exe:bar.txt")));
     }
 
     @Test
@@ -392,20 +478,17 @@ class PathUtilsTest extends AbstractTempDirTest {
     }
 
     @Test
-    void testIsDirectory() throws IOException {
+    void testIsDirectory(@TempDir final Path tempDir) throws IOException {
         assertFalse(PathUtils.isDirectory(null));
 
         assertTrue(PathUtils.isDirectory(tempDirPath));
-        try (TempFile testFile1 = TempFile.create(tempDirPath, "prefix", null)) {
-            assertFalse(PathUtils.isDirectory(testFile1.get()));
+        final Path testFile1 = Files.createTempFile(tempDirPath, "prefix", null);
+        assertFalse(PathUtils.isDirectory(testFile1));
 
-            Path ref = null;
-            try (TempDirectory tempDir = TempDirectory.create(getClass().getCanonicalName())) {
-                ref = tempDir.get();
-                assertTrue(PathUtils.isDirectory(tempDir.get()));
-            }
-            assertFalse(PathUtils.isDirectory(ref));
-        }
+        final Path directory = Files.createDirectory(tempDir.resolve("directory"));
+        assertTrue(PathUtils.isDirectory(directory));
+        Files.delete(directory);
+        assertFalse(PathUtils.isDirectory(directory));
     }
 
     @Test
@@ -431,12 +514,11 @@ class PathUtilsTest extends AbstractTempDirTest {
         assertFalse(PathUtils.isRegularFile(null));
 
         assertFalse(PathUtils.isRegularFile(tempDirPath));
-        try (TempFile testFile1 = TempFile.create(tempDirPath, "prefix", null)) {
-            assertTrue(PathUtils.isRegularFile(testFile1.get()));
+        final Path testFile1 = Files.createTempFile(tempDirPath, "prefix", null);
+        assertTrue(PathUtils.isRegularFile(testFile1));
 
-            Files.delete(testFile1.get());
-            assertFalse(PathUtils.isRegularFile(testFile1.get()));
-        }
+        Files.delete(testFile1);
+        assertFalse(PathUtils.isRegularFile(testFile1));
     }
 
     @Test
@@ -541,13 +623,11 @@ class PathUtilsTest extends AbstractTempDirTest {
     }
 
     @Test
+    @DisabledOnOs(OS.LINUX)
     void testSetReadOnlyFile() throws IOException {
         final Path resolved = tempDirPath.resolve("testSetReadOnlyFile.txt");
         // Ask now, as we are allowed before editing parent permissions.
         final boolean isPosix = PathUtils.isPosix(tempDirPath);
-
-        // TEMP HACK
-        assumeFalse(SystemUtils.IS_OS_LINUX);
 
         PathUtils.writeString(resolved, "test", StandardCharsets.UTF_8);
         final boolean readable = Files.isReadable(resolved);
