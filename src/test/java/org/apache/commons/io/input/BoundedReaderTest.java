@@ -19,6 +19,7 @@
 package org.apache.commons.io.input;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -126,6 +127,21 @@ class BoundedReaderTest {
     }
 
     @Test
+    void testMarkResetAfterInitialSkip() throws IOException {
+        try (BoundedReader mr = new BoundedReader(new BufferedReader(new StringReader("01234567890"), 2), 10)) {
+            assertEquals(5, mr.skip(5));
+            mr.mark(2);
+            final char[] cbuf = new char[4];
+            assertEquals(2, mr.read(cbuf, 0, cbuf.length));
+            assertEquals('5', cbuf[0]);
+            assertEquals('6', cbuf[1]);
+            assertEquals(-1, mr.read());
+            mr.reset();
+            assertEquals('5', mr.read());
+        }
+    }
+
+    @Test
     void testMarkResetFromOffset1() throws IOException {
         try (BoundedReader mr = new BoundedReader(bufReader1, 3)) {
             mr.mark(3);
@@ -223,6 +239,46 @@ class BoundedReaderTest {
             mr.read();
             mr.read();
             assertEquals(-1, mr.read());
+        }
+    }
+
+    @Test
+    void testResetAfterInvalidatedMarkPreservesLimit() throws IOException {
+        try (BoundedReader reader = new BoundedReader(new BufferedReader(new StringReader("abc"), 1), 2)) {
+            reader.mark(1);
+            assertEquals(2, reader.skip(2));
+            assertThrows(IOException.class, reader::reset);
+            assertEquals(0, reader.skip(1));
+            assertEquals(-1, reader.read());
+        }
+    }
+
+    @Test
+    void testResetBeforeMark() throws IOException {
+        try (BoundedReader reader = new BoundedReader(new StringReader("abc"), 1)) {
+            assertEquals('a', reader.read());
+            reader.reset();
+            assertEquals('a', reader.read());
+            assertEquals(-1, reader.read());
+        }
+    }
+
+    @Test
+    void testResetFailurePreservesLimit() throws IOException {
+        try (BoundedReader reader = new BoundedReader(new BufferedReader(new StringReader("abc")), 1)) {
+            assertEquals('a', reader.read());
+            assertThrows(IOException.class, reader::reset);
+            assertEquals(-1, reader.read());
+        }
+    }
+
+    @Test
+    void testResetFailurePreservesRemainingLimit() throws IOException {
+        try (BoundedReader reader = new BoundedReader(new BufferedReader(new StringReader("abc")), 2)) {
+            assertEquals('a', reader.read());
+            assertThrows(IOException.class, reader::reset);
+            assertEquals('b', reader.read());
+            assertEquals(-1, reader.read());
         }
     }
 

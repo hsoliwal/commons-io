@@ -60,18 +60,18 @@ public class BoundedReader extends ProxyReader {
     }
 
     /**
-     * marks the target stream.
+     * Marks the target reader at its current position.
+     * <p>
+     * The read-ahead limit is measured from the marked position. The overall character limit supplied to the constructor still applies.
+     * </p>
      *
-     * @param readAheadLimit The number of characters that can be read while still retaining the ability to do #reset().
-     *                       Note that this parameter is not validated with respect to maxCharsFromTargetReader. There
-     *                       is no way to pass past maxCharsFromTargetReader, even if this value is greater.
-     *
+     * @param readAheadLimit The number of characters allowed to be read from the marked position, subject to the overall character limit.
      * @throws IOException If an I/O error occurs while calling the underlying reader's mark method.
      * @see Reader#mark(int)
      */
     @Override
     public void mark(final int readAheadLimit) throws IOException {
-        this.readAheadLimit = readAheadLimit - charsRead;
+        this.readAheadLimit = readAheadLimit;
         markedAt = charsRead;
         super.mark(readAheadLimit);
     }
@@ -119,15 +119,19 @@ public class BoundedReader extends ProxyReader {
     }
 
     /**
-     * Resets the target to the latest mark.
+     * Resets the underlying reader.
+     * <p>
+     * A successful reset restores the character count recorded by {@link #mark(int)}, or sets it to zero if this reader has not been marked.
+     * If this method throws an exception, the character count remains unchanged.
+     * </p>
      *
-     * @throws IOException If an I/O error occurs while calling the underlying reader's reset method.
+     * @throws IOException If the underlying reader cannot be reset.
      * @see Reader#reset()
      */
     @Override
     public void reset() throws IOException {
-        charsRead = markedAt;
         super.reset();
+        charsRead = markedAt == INVALID ? 0 : markedAt;
     }
 
     @Override
