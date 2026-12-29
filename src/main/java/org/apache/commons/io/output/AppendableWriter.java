@@ -19,7 +19,6 @@ package org.apache.commons.io.output;
 
 import java.io.IOException;
 import java.io.Writer;
-import java.util.Objects;
 
 import org.apache.commons.io.IOUtils;
 
@@ -159,8 +158,7 @@ public class AppendableWriter<T extends Appendable> extends Writer {
      */
     @Override
     public void write(final String str, final int off, final int len) throws IOException {
-        // appendable.append will add "null" for a null String; add an explicit null check
-        Objects.requireNonNull(str, "str");
+        IOUtils.checkFromIndexSize(str, off, len);
         appendable.append(str, off, off + len);
     }
 }
